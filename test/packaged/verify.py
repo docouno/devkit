@@ -1427,6 +1427,67 @@ class Verification:
                              "fromVersion": state["version"], "toVersion": version,
                              "preservedFiles": len(preserve), "unknownMetadataPreserved": True})
 
+    def verify_tslib_archive(self, root, label):
+        lib = root / "packages/lib"
+        package = json.loads((lib / "package.json").read_text())
+        tarball = lib / "release/corp-sdk-0.2.0.tgz"
+        receipt_path = lib / "release/package-receipt.json"
+        require(tarball.is_file() and receipt_path.is_file(), "Missing packaged ts-library tarball or receipt")
+        receipt = json.loads(receipt_path.read_text())
+        data = tarball.read_bytes()
+        digest = sha256(data)
+        require(receipt["name"] == package["name"] == "@corp/sdk"
+                and receipt["version"] == package["version"] == "0.2.0"
+                and receipt["filename"] == tarball.name and receipt["size"] == len(data)
+                and receipt["sha256"] == digest
+                and receipt["publintPassed"] is True and receipt["attwPassed"] is True,
+                f"Unexpected package receipt: {receipt}")
+        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
+            for entry in ("dist/index.mjs", "dist/index.d.mts"):
+                require(tar.extractfile("package/" + entry).read() == (lib / entry).read_bytes(),
+                        f"Library tarball does not contain the current {entry}")
+            require(not any(name.startswith("package/src/") for name in tar.getnames()), "Library tarball leaked src/")
+        self.results.append({"label": label, "passed": True, "archive": tarball.name, "sha256": digest})
+
+    def verify_shared_library_build(self, root):
+        self.run("tslib-add-web", self.cli(self.manager, "add-app", root, "--name", "web",
+                                          "--template", "react-web", "--use", "lib"))
+        web = root / "apps/web"
+        lib = root / "packages/lib"
+        components = json.loads((root / ".devkit/manifest.json").read_text())["components"]
+        require(set(components) == {"apps/web", "packages/lib"}
+                and components["apps/web"]["dependencies"] == ["packages/lib"],
+                "Missing web dependency on the registered library")
+        require(json.loads((web / "package.json").read_text())["dependencies"]["@corp/sdk"] == "workspace:*",
+                "Web app does not use the workspace library")
+        rules = (root / ".devkit/project.mk").read_text().splitlines()
+        for rule in ("check-web: check/packages/lib build/packages/lib", "test-web: build/packages/lib",
+                     "build-web: build/packages/lib", "package/packages/lib: build/packages/lib"):
+            require(rule in rules, f"Missing generated prerequisite: {rule}")
+        require((root / ".devkit/runtime/GUIDE.md").read_bytes() == (self.manager / "runtime/GUIDE.md").read_bytes(),
+                "Installed guide differs from the selected release")
+
+        before = source_snapshot(root)
+        self.make(root, "setup", label="tslib-web-setup")
+        # Discard outputs from the zero-app run before checking the combined command.
+        for directory in (lib / "dist", lib / "release", web / "dist"):
+            if directory.exists():
+                shutil.rmtree(directory)
+        output = self.make(root, "check", "test", "build", "package", label="tslib-web-ci")
+        output = re.sub(r"\x1b\[[0-9;]*m", "", output)
+        require(output.count("tsdown && devkit-verify --pack") == 1, "Expected a single library build")
+        require(output.count("devkit-pack") == 1, "Expected a single packaging step")
+        # Match each Vitest summary to its working directory, in either order.
+        suites = re.split(r"(?m)^\s*RUN\s+\S+\s+/workspace/", output)[1:]
+        require(sorted(suite.splitlines()[0].strip() for suite in suites) == ["apps/web", "packages/lib"],
+                "Expected one Vitest run in each component")
+        for suite in suites:
+            require(re.search(r"(?m)^\s*Tests\s+[1-9]\d* passed\b", suite),
+                    f"No passing tests in {suite.splitlines()[0]}")
+        require((web / "dist/index.html").is_file(), "Missing web production build")
+        self.verify_tslib_archive(root, "tslib-web-package")
+        require(source_snapshot(root) == before, "Workspace setup or CI gates changed source inputs")
+
     def verify_v04_libraries_and_design_system(self, fullstack):
         # 1. Zero-app ts-library lifecycle: init -> setup -> dev refusal -> check/test/build ->
         #    private package refusal -> "private": false + devkit sync -> npm version 0.2.0 ->
@@ -1456,18 +1517,8 @@ class Verification:
         self.make(tslib, "setup", label="tslib-setup-after-version")
         self.make(tslib, "package", label="tslib-package")
 
-        tarball = tslib / "packages/lib/release/corp-sdk-0.2.0.tgz"
-        receipt_path = tslib / "packages/lib/release/package-receipt.json"
-        require(tarball.is_file() and receipt_path.is_file(), "Missing packaged ts-library tarball or receipt")
-        receipt = json.loads(receipt_path.read_text())
-        require(receipt["name"] == "@corp/sdk" and receipt["version"] == "0.2.0"
-                and receipt["filename"] == "corp-sdk-0.2.0.tgz", f"Unexpected package receipt: {receipt}")
-        with tarfile.open(tarball) as tar:
-            members = [entry.name for entry in tar.getmembers()]
-            require(any(name.startswith("package/dist/") for name in members), "Library tarball lacks dist/")
-            require(not any(name.startswith("package/src/") for name in members), "Library tarball leaked src/")
-        self.results.append({"label": "tslib-zero-app-package", "passed": True,
-                             "archive": tarball.name, "sha256": sha256(tarball.read_bytes())})
+        self.verify_tslib_archive(tslib, "tslib-zero-app-package")
+        self.verify_shared_library_build(tslib)
 
         # 2. Design-system preset: packages/ui + apps/playground, live HMR on packages/ui/src/Button.tsx,
         #    and publishable UI library packaging.
