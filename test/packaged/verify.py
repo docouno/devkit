@@ -177,10 +177,11 @@ def changed_files(changes):
                 path.write_bytes(contents)
 
 
-def library_release(component):
+def library_release(component, name, version):
     """Check the receipt against the delivered bytes, independently of the packer."""
     manifest = json.loads((component / "package.json").read_bytes())
-    name, version = manifest["name"], manifest["version"]
+    require((manifest["name"], manifest["version"]) == (name, version),
+            f"Expected the library manifest to retain {name}@{version}")
     filename = f"{name.lstrip('@').replace('/', '-')}-{version}.tgz"
     tarball = component / "release" / filename
     data = tarball.read_bytes()
@@ -1473,20 +1474,24 @@ class Verification:
                     "Failed build emitted a release")
         return output
 
-    def verify_package_inputs(self, root, tarball, files):
+    def verify_package_inputs(self, root, name, version):
         component = root / "packages/lib"
+        tarball, files = library_release(component, name, version)
+        before = sha256(tarball.read_bytes())
+        self.results.append({"label": "tslib-zero-app-package", "passed": True,
+                             "archive": tarball.name, "sha256": before})
+
         readme = component / "README.md"
         declaration = component / "dist/index.d.mts"
         marker = f"after-build-{self.token}"
         fragment = root / f"{self.token}.mk"
         args = ("-f", "Makefile", "-f", fragment, "build")
-        before = sha256(tarball.read_bytes())
         require(marker.encode() not in files.get("package/README.md", b""), "README marker already packed")
         add_readme = (".PHONY: add-readme\nadd-readme:\n"
                       f"\t@echo '{marker}' >> packages/lib/README.md\n")
         with changed_files({fragment: add_readme, readme: readme.read_text() if readme.exists() else ""}):
             self.make(root, *args, "add-readme", "package", "package=lib", label="tslib-package-new-readme")
-            updated, contents = library_release(component)
+            updated, contents = library_release(component, name, version)
             require(updated == tarball and sha256(updated.read_bytes()) != before,
                     "Expected different bytes for the same package version")
             require(marker in readme.read_text() and contents["package/README.md"] == readme.read_bytes(),
@@ -1494,15 +1499,17 @@ class Verification:
 
         receipt = component / "release/package-receipt.json"
         previous = tarball.read_bytes(), receipt.read_bytes()
-        leak = '/// <reference types="vite/client" />'
+        # TypeScript only recognizes reference directives before the first declaration.
+        prefix = f'/// <reference types="vite/client" />\n// {marker}\n'
+        staged = root / f"{self.token}.tmp"
         break_types = (".PHONY: break-types\nbreak-types:\n"
-                       f"\t@echo '{leak}' >> packages/lib/dist/index.d.mts\n"
-                       f"\t@echo '// {marker}' >> packages/lib/dist/index.d.mts\n")
-        with changed_files({fragment: break_types, declaration: declaration.read_text()}):
+                       f"\t@cat packages/lib/dist/index.d.mts >> {staged.name}\n"
+                       f"\t@mv {staged.name} packages/lib/dist/index.d.mts\n")
+        with changed_files({fragment: break_types, staged: prefix, declaration: declaration.read_text()}):
             output = self.make(root, *args, "break-types", "package", "package=lib",
                                label="tslib-package-invalid-types",
                                expected='Declaration file dist/index.d.mts leaks a "vite/client" reference.')
-            require("[pack-verification]" not in output and f"{leak}\n// {marker}" in declaration.read_text(),
+            require("[pack-verification]" not in output and declaration.read_text().startswith(prefix),
                     "Expected packaging to reject the declaration changed after a successful build")
             require((tarball.read_bytes(), receipt.read_bytes()) == previous,
                     "Failed validation replaced the previous tarball or receipt")
@@ -1537,11 +1544,7 @@ class Verification:
         self.make(tslib, "setup", label="tslib-setup-after-version")
         self.make(tslib, "package", label="tslib-package")
 
-        tarball, files = library_release(tslib / "packages/lib")
-        require(tarball.name == "corp-sdk-0.2.0.tgz", f"Unexpected versioned archive: {tarball.name}")
-        self.results.append({"label": "tslib-zero-app-package", "passed": True,
-                             "archive": tarball.name, "sha256": sha256(tarball.read_bytes())})
-        self.verify_package_inputs(tslib, tarball, files)
+        self.verify_package_inputs(tslib, "@corp/sdk", "0.2.0")
 
         # 2. Design-system preset: packages/ui + apps/playground, live HMR on packages/ui/src/Button.tsx,
         #    and publishable UI library packaging.
@@ -1592,7 +1595,7 @@ class Verification:
             self.make(ds, "setup", label="design-system-setup-after-sync")
             passed = self.make(ds, *args, label="design-system-ui-package")
             require(marker in passed, "Playground check marker did not run with a valid UI library")
-        ui_tarball, ui_members = library_release(ds / "packages/ui")
+        ui_tarball, ui_members = library_release(ds / "packages/ui", ui_pkg["name"], ui_pkg["version"])
         require(any(name.endswith(".css") and name.startswith("package/dist/") for name in ui_members),
                 "Packaged react-ui archive lacks dist/*.css")
         self.results.append({"label": "design-system-ui-package", "passed": True,
