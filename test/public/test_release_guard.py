@@ -521,26 +521,28 @@ class DocumentationGuard(unittest.TestCase):
                         if lines[i].strip() and not lines[i].startswith(" ")), len(lines))
             return textwrap.dedent("\n".join(lines[start:end]))
 
+        def mentions_make(line, prefix):
+            if line.startswith("#"):
+                return line.startswith("# " + prefix + "make ")
+            return not re.match(r"(?:- +)?name\s*:", line) and re.search(r"\bmake\b", line)
+
         source = (REPO / "docs/ci.md").read_text()
         github, gitlab = re.findall(r"(?ms)^```yaml\n(.*?)^```", source)
         steps = section(section(section(github, "jobs"), "verify"), "steps")
         script = section(section(gitlab, "verify"), "script")
-        # Keep continuation lines with their YAML field. A folded selector
-        # changes every goal, and a quoted command still runs a second Make.
-        fields = re.split(r"(?m)^(?=- |  \S)", steps)
-        runs = [field for field in fields if re.match(r"""(?:- +|  )(?:# )?(['"]?run['"]?\s*:|\{)""", field)]
-        items = re.split(r"(?m)^(?=\S)", script)
-        commands = [item for item in items if item.startswith(("- ", "# - "))]
-        for provider, entries, prefix in (
-            ("GitHub Actions", runs, "run: "),
-            ("GitLab CI", commands, "- "),
+        # Keep each field with its continuations. Look for Make on every
+        # line so unfamiliar quoting or indentation cannot hide another call.
+        for provider, entries, indent, prefix in (
+            ("GitHub Actions", re.split(r"(?m)^(?=\S|  \S)", steps), "  ", "run: "),
+            ("GitLab CI", re.split(r"(?m)^(?=\S)", script), "", "- "),
         ):
             with self.subTest(provider=provider):
-                make_entries = [entry.strip() for entry in entries if re.search(r"\bmake\b", entry)]
+                make_entries = [entry.rstrip() for entry in entries
+                                if any(mentions_make(line.strip(), prefix) for line in entry.splitlines())]
                 self.assertEqual(make_entries, [
-                    prefix + "make setup",
-                    prefix + "make check test build",
-                    "# " + prefix + "make check test build package",
+                    indent + prefix + "make setup",
+                    indent + prefix + "make check test build",
+                    indent + "# " + prefix + "make check test build package",
                 ])
 
     def test_consumer_guides_cover_ci_packaging_choices(self):
