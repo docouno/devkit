@@ -517,13 +517,13 @@ class DocumentationGuard(unittest.TestCase):
             """Read a block mapping from the two examples without a YAML dependency."""
             lines = source.splitlines()
             start = lines.index(key + ":") + 1
-            end = next((i for i in range(start, len(lines))
-                        if lines[i].strip() and not lines[i].startswith(" ")), len(lines))
-            return textwrap.dedent("\n".join(lines[start:end]))
+            end = next((i for i in range(start, len(lines)) if re.match(r"[^\s#]", lines[i])), len(lines))
+            # Comments can have any indentation. Keep only the optional Make commands.
+            body = (line for line in lines[start:end]
+                    if not line.lstrip().startswith("#") or line.lstrip().startswith(("# run: make ", "# - make ")))
+            return textwrap.dedent("\n".join(body))
 
-        def mentions_make(line, prefix):
-            if line.startswith("#"):
-                return line.startswith("# " + prefix + "make ")
+        def mentions_make(line):
             return not re.match(r"(?:- +)?name\s*:", line) and re.search(r"\bmake\b", line)
 
         source = (REPO / "docs/ci.md").read_text()
@@ -538,7 +538,7 @@ class DocumentationGuard(unittest.TestCase):
         ):
             with self.subTest(provider=provider):
                 make_entries = [entry.rstrip() for entry in entries
-                                if any(mentions_make(line.strip(), prefix) for line in entry.splitlines())]
+                                if any(mentions_make(line.strip()) for line in entry.splitlines())]
                 self.assertEqual(make_entries, [
                     indent + prefix + "make setup",
                     indent + prefix + "make check test build",
