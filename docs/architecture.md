@@ -65,7 +65,7 @@ Every task executes inside digest-pinned Linux containers (`DEVKIT_NODE_IMAGE`, 
    - Network access is disabled (`--network none`).
 2. **Isolated library packaging (`package` for `ts-library` and `react-ui`)**:
    - Runs under `--network none` with `/workspace`, `node_modules`, and `{component}/dist` mounted read-only.
-   - Only `{component}/release` (and `/tmp`) is writable, ensuring `pnpm pack`, `publint`, and `@arethetypeswrong/core` validate the exact `dist/` produced by `build` without mutating build outputs or workspace state.
+   - Of the project directories, only `{component}/release` is writable. The default `devkit-pack` script [validates a fresh archive](publishing.md#why-the-library-is-checked-twice) because inputs can change between the build and packaging containers.
 3. **Explicit write sessions (`make fix`, `devkit exec --write`)**:
    - Rust formatting (`make fix app=NAME` or `package=NAME`) mounts the selected component writable under `--network none` and formats its members.
    - Rust `exec --write` grants checkout-wide write access so Cargo can update the root lock and component manifests together. Read-only Rust exec sends build artifacts to `/tmp/cargo-target`. Run `make setup` after dependency edits to refresh readiness.

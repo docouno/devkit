@@ -77,17 +77,50 @@ make test
 make package package=ui
 ```
 
-`make package` runs `build/packages/ui` (`tsdown`) and then executes `devkit-pack` inside an isolated `--network none` container (`dist/` mounted read-only, `release/` writable):
+On success, the default scripts write two files to `packages/<slug>/release/`:
 
-1. Verifies `private === false` and all `exports` targets exist inside the packed archive without leaking `src/`, tests, configs, or test ambient types.
-2. Runs `pnpm pack --config.ignore-scripts=true` into a temporary staging directory.
-3. Rejects source `file:` runtime dependencies and requires every `workspace:` target to be a registered library with explicit `"private": false`, then validates package structure and export conditions with `publint` (`strict: true`).
-4. Validates TypeScript declaration resolution (`node16-esm` and `bundler`) with `@arethetypeswrong/core`.
-5. Publishes two deterministic outputs in `packages/<slug>/release/`:
-   - `<safe-name>-<version>.tgz` (for example `acme-ui-0.2.0.tgz`)
-   - `package-receipt.json` (`name`, `version`, `filename`, `sha256`, `shasum`, `integrity`, `size`, `entryCount`, `publintPassed`, `attwProfile`, `attwPassed`)
+- `<safe-name>-<version>.tgz` (for example `acme-ui-0.2.0.tgz`)
+- `package-receipt.json` (`name`, `version`, `filename`, `sha256`, `shasum`, `integrity`, `size`, `entryCount`, `publintPassed`, `attwProfile`, `attwPassed`)
 
 If `"private": true` is still set, `make package package=<slug>` explains how to enable `"private": false` and run `make sync`.
+
+### Why the library is checked twice
+
+When you package a public `ts-library` or `react-ui` library, the default scripts build it once and validate two archives:
+
+1. **Build** runs `tsdown && devkit-verify --pack`. It checks a temporary archive and discards it. A missing export fails even a standalone build and stops dependent targets, such as an application's `check`, before they run.
+2. **Package** runs `devkit-pack` in a separate offline container with `dist/` read-only and the selected library's `release/` writable. It packs the current inputs, validates that archive and copies those exact bytes to `release/` with their receipt. If validation fails, the previous archive and receipt can still be present. Publish only after a successful command.
+
+Other tasks can run between these steps. Even a new `README.md` changes the tarball without changing the name, version or `dist/`. Reusing the first archive would require transferring it between containers and proving that every input was still current. Deferring all validation until packaging would lose the early failure.
+
+Both commands call `verifyPackableComponent` from `@docouno/env/pack`. For public libraries, both reject `file:` runtime dependencies and require `workspace:` runtime dependencies to reference registered public libraries. The build's local dependency exception applies only to private libraries.
+
+Each pass uses `pnpm pack --config.ignore-scripts=true`, checks export targets, rejects leaked source, tests, configs and test types in declarations, and runs strict `publint` and `@arethetypeswrong/core` (`node16-esm` and `bundler`). Custom scripts control which checks run. Keep both commands in wrappers to retain both guarantees.
+
+### Reproduce the checks
+
+Start with a public `ts-library` named `lib` and a dependent `react-web` app (for example, add it with `make add-app name=web template=react-web use=lib`). After `make sync` and `make setup`, run each row separately. Count `tsdown` once per library build and one archive check for each `devkit-verify --pack` or `devkit-pack` in the script output. Plain `devkit-verify` does no archive check.
+
+| Command                         | Builds of `lib` | Archive checks | Writes a release |
+| ------------------------------- | --------------- | -------------- | ---------------- |
+| `make build package=lib`        | 1               | 1              | No               |
+| `make package package=lib`      | 1               | 2              | Yes              |
+| `make check test build package` | 1               | 2              | Yes              |
+
+Make shares the library build across targets within one invocation. Use `make --trace` with the same goals to see when the application runs between the two checks.
+
+### Local cost of the extra check
+
+On Linux x86-64 with Devkit 0.6.0 and Node 24.22.1, adding `--pack` to `devkit-verify` cost **683 ms** on a synthetic 1,007,779-byte tarball. Median time from CLI launch to exit rose from 1,928 to 2,611 ms over four runs per mode, alternating the order in pairs of fresh Node processes in one offline container. This measures the extra build check alone. CI time also depends on the rest of the workflow.
+
+For comparison, timing just `verifyPackableComponent(process.cwd(), { allowPrivateLocalDeps })` after import gave these medians. Each cell covers five fresh offline Node processes in `packages/lib` on unchanged inputs. Every returned receipt matched the one from `make package`.
+
+| Tarball                     | Build (`true`) | Package (`false`) |
+| --------------------------- | -------------- | ----------------- |
+| Template (1,911 bytes)      | 436 ms         | 447 ms            |
+| Synthetic (1,007,779 bytes) | 780 ms         | 748 ms            |
+
+To approximate the larger case, extend `src/index.ts` with an exported `string[]` of 5,000 Base64 strings (96 pseudorandom bytes each) and 1,500 exported interfaces with a string label, numeric amount and unique string literal kind. Run `make package package=lib` again before timing.
 
 ## 4. Publish to Public npm (GitHub Actions OIDC Trusted Publishing)
 

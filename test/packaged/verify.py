@@ -8,6 +8,7 @@ author checkout; logs and a structured receipt remain in .artifacts/packaged.
 from __future__ import annotations
 
 import argparse
+import base64
 from contextlib import contextmanager
 from functools import partial
 import hashlib
@@ -174,6 +175,32 @@ def changed_files(changes):
                 path.unlink(missing_ok=True)
             else:
                 path.write_bytes(contents)
+
+
+def library_release(component):
+    """Check the receipt against the delivered bytes, independently of the packer."""
+    manifest = json.loads((component / "package.json").read_bytes())
+    name, version = manifest["name"], manifest["version"]
+    filename = f"{name.lstrip('@').replace('/', '-')}-{version}.tgz"
+    tarball = component / "release" / filename
+    data = tarball.read_bytes()
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+        require(not any(path.startswith("package/src/") for path in archive.getnames()),
+                "Library tarball leaked src/")
+        entries = [entry for entry in archive if entry.isfile()]
+        files = {entry.name: archive.extractfile(entry).read() for entry in entries}
+    packed = json.loads(files["package/package.json"])
+    require((packed["name"], packed["version"]) == (name, version), "Wrong packed library identity")
+    require(any(path.startswith("package/dist/") for path in files), "Library tarball lacks dist/")
+    receipt = json.loads((component / "release/package-receipt.json").read_bytes())
+    expected = {
+        "name": name, "version": version, "filename": filename, "size": len(data),
+        "sha256": sha256(data), "shasum": hashlib.sha1(data).hexdigest(),
+        "integrity": "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode("ascii"),
+        "entryCount": len(entries), "publintPassed": True, "attwProfile": "esm-only", "attwPassed": True,
+    }
+    require(receipt == expected, f"Receipt does not match {filename}: {receipt} != {expected}")
+    return tarball, files
 
 
 def publish_links_crate(registry, name, links):
@@ -1427,6 +1454,57 @@ class Verification:
                              "fromVersion": state["version"], "toVersion": version,
                              "preservedFiles": len(preserve), "unknownMetadataPreserved": True})
 
+    def verify_missing_export(self, root, slug, *targets):
+        component = root / "packages" / slug
+        path = component / "package.json"
+        manifest = json.loads(path.read_text())
+        require(manifest["private"] is False, "Expected a public library")
+        manifest["exports"]["./unbuilt"] = "./dist/not-built.mjs"
+        label = f"{slug}-missing-export"
+        with changed_files({path: json.dumps(manifest, indent=2) + "\n"}):
+            self.run(f"{label}-sync", self.cli(self.manager, "sync", root))
+            self.make(root, "setup", label=f"{label}-setup")
+            error = '[pack-verification] Export target "./dist/not-built.mjs" is missing from the packed tarball.'
+            output = self.make(root, *targets, label=label, expected=error)
+            require(not any((component / "release").glob("*.tgz"))
+                    and not (component / "release/package-receipt.json").exists(),
+                    "Failed build emitted a release")
+        return output
+
+    def verify_package_inputs(self, root, tarball, files):
+        component = root / "packages/lib"
+        readme = component / "README.md"
+        declaration = component / "dist/index.d.mts"
+        marker = f"after-build-{self.token}"
+        fragment = root / f"{self.token}.mk"
+        args = ("-f", "Makefile", "-f", fragment, "build")
+        before = sha256(tarball.read_bytes())
+        require(marker.encode() not in files.get("package/README.md", b""), "README marker already packed")
+        add_readme = (".PHONY: add-readme\nadd-readme:\n"
+                      f"\t@echo '{marker}' >> packages/lib/README.md\n")
+        with changed_files({fragment: add_readme, readme: readme.read_text() if readme.exists() else ""}):
+            self.make(root, *args, "add-readme", "package", "package=lib", label="tslib-package-new-readme")
+            updated, contents = library_release(component)
+            require(updated == tarball and sha256(updated.read_bytes()) != before,
+                    "Expected different bytes for the same package version")
+            require(marker in readme.read_text() and contents["package/README.md"] == readme.read_bytes(),
+                    "Package did not include the README written after build")
+
+        receipt = component / "release/package-receipt.json"
+        previous = tarball.read_bytes(), receipt.read_bytes()
+        leak = '/// <reference types="vite/client" />'
+        break_types = (".PHONY: break-types\nbreak-types:\n"
+                       f"\t@echo '{leak}' >> packages/lib/dist/index.d.mts\n"
+                       f"\t@echo '// {marker}' >> packages/lib/dist/index.d.mts\n")
+        with changed_files({fragment: break_types, declaration: declaration.read_text()}):
+            output = self.make(root, *args, "break-types", "package", "package=lib",
+                               label="tslib-package-invalid-types",
+                               expected='Declaration file dist/index.d.mts leaks a "vite/client" reference.')
+            require("[pack-verification]" not in output and f"{leak}\n// {marker}" in declaration.read_text(),
+                    "Expected packaging to reject the declaration changed after a successful build")
+            require((tarball.read_bytes(), receipt.read_bytes()) == previous,
+                    "Failed validation replaced the previous tarball or receipt")
+
     def verify_v04_libraries_and_design_system(self, fullstack):
         # 1. Zero-app ts-library lifecycle: init -> setup -> dev refusal -> check/test/build ->
         #    private package refusal -> "private": false + devkit sync -> npm version 0.2.0 ->
@@ -1449,6 +1527,7 @@ class Verification:
         pkg["name"] = "@corp/sdk"
         pkg["private"] = False
         pkg_path.write_text(json.dumps(pkg, indent=2) + "\n")
+        self.verify_missing_export(tslib, "lib", "build", "package=lib")
         self.run("tslib-sync", self.cli(self.manager, "sync", tslib))
         self.make(tslib, "setup", label="tslib-setup-after-sync")
         self.run("tslib-npm-version", self.exec_cli(
@@ -1456,18 +1535,11 @@ class Verification:
         self.make(tslib, "setup", label="tslib-setup-after-version")
         self.make(tslib, "package", label="tslib-package")
 
-        tarball = tslib / "packages/lib/release/corp-sdk-0.2.0.tgz"
-        receipt_path = tslib / "packages/lib/release/package-receipt.json"
-        require(tarball.is_file() and receipt_path.is_file(), "Missing packaged ts-library tarball or receipt")
-        receipt = json.loads(receipt_path.read_text())
-        require(receipt["name"] == "@corp/sdk" and receipt["version"] == "0.2.0"
-                and receipt["filename"] == "corp-sdk-0.2.0.tgz", f"Unexpected package receipt: {receipt}")
-        with tarfile.open(tarball) as tar:
-            members = [entry.name for entry in tar.getmembers()]
-            require(any(name.startswith("package/dist/") for name in members), "Library tarball lacks dist/")
-            require(not any(name.startswith("package/src/") for name in members), "Library tarball leaked src/")
+        tarball, files = library_release(tslib / "packages/lib")
+        require(tarball.name == "corp-sdk-0.2.0.tgz", f"Unexpected versioned archive: {tarball.name}")
         self.results.append({"label": "tslib-zero-app-package", "passed": True,
                              "archive": tarball.name, "sha256": sha256(tarball.read_bytes())})
+        self.verify_package_inputs(tslib, tarball, files)
 
         # 2. Design-system preset: packages/ui + apps/playground, live HMR on packages/ui/src/Button.tsx,
         #    and publishable UI library packaging.
@@ -1505,18 +1577,22 @@ class Verification:
         ui_pkg = json.loads(ui_pkg_path.read_text())
         ui_pkg["private"] = False
         ui_pkg_path.write_text(json.dumps(ui_pkg, indent=2) + "\n")
-        self.run("design-system-ui-sync", self.cli(self.manager, "sync", ds))
-        self.make(ds, "setup", label="design-system-setup-after-sync")
-        self.make(ds, "package", label="design-system-ui-package")
-        ui_receipt = json.loads((ds / "packages/ui/release/package-receipt.json").read_text())
-        ui_tarball = ds / "packages/ui/release" / ui_receipt["filename"]
-        require(ui_tarball.is_file(), "Missing packaged react-ui archive")
-        with tarfile.open(ui_tarball) as tar:
-            ui_members = [entry.name for entry in tar.getmembers()]
-            require(any(name.endswith(".css") and name.startswith("package/dist/") for name in ui_members),
-                    "Packaged react-ui archive lacks dist/*.css")
-            require(not any(name.startswith("package/src/") for name in ui_members),
-                    "Packaged react-ui archive leaked src/")
+        # Append a final prerequisite after the generated library prerequisites.
+        marker = f"playground-ready-{self.token}"
+        fragment = ds / f"{self.token}.mk"
+        probe = (".PHONY: observe-playground\ncheck-playground: observe-playground\n"
+                 f"observe-playground:\n\t@echo '{marker}'\n")
+        with changed_files({fragment: probe}):
+            args = ("-f", "Makefile", "-f", fragment, "check", "package")
+            failed = self.verify_missing_export(ds, "ui", *args)
+            require(marker not in failed, "Playground check reached despite a broken UI export")
+            self.run("design-system-ui-sync", self.cli(self.manager, "sync", ds))
+            self.make(ds, "setup", label="design-system-setup-after-sync")
+            passed = self.make(ds, *args, label="design-system-ui-package")
+            require(marker in passed, "Playground check marker did not run with a valid UI library")
+        ui_tarball, ui_members = library_release(ds / "packages/ui")
+        require(any(name.endswith(".css") and name.startswith("package/dist/") for name in ui_members),
+                "Packaged react-ui archive lacks dist/*.css")
         self.results.append({"label": "design-system-ui-package", "passed": True,
                              "archive": ui_tarball.name, "sha256": sha256(ui_tarball.read_bytes())})
 
