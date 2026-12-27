@@ -4232,7 +4232,7 @@ fn pinned_cargo_metadata_distinguishes_patch_precedence_and_replacement_sources(
     put(
         root,
         "apps/worker/Cargo.toml",
-        "[package]\nname='worker'\nversion='1.0.0'\n[dependencies]\nserde_json='=1.0.154'\n",
+        "[package]\nname='worker'\nversion='1.0.0'\n[dependencies]\nhttp='=1.5.0'\n",
     );
     rust(
         root,
