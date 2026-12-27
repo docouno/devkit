@@ -59,6 +59,18 @@ From Devkit `0.6.0`, adding or registering the first Electron app installs `.dev
 
 Scope `setup`, `check`, `fix`, `test`, `build`, and `package` with `app=<name>` or `package=<name>` when working on a single component. `make info` and its `make status` alias probe the checkout lock without waiting. Read-only `make exec` and `make logs` use shared locks. Mutating tasks queue up to `DEVKIT_LOCK_TIMEOUT_MS` (default `120000`).
 
+### Run workspace gates in CI
+
+Run `make setup` separately, then choose one command. With the default scripts, Make builds a shared library once before checking its consumers and reuses the result for later goals in the same invocation.
+
+- Use `make check test build` to check, test and build the workspace.
+- Use `make check test build package` to also archive every registered Electron app and every `ts-library` or `react-ui` library with explicit `"private": false`. Private libraries may build without an archive. Packaging fails if nothing qualifies.
+- Use `make check test build && make package package=lib` to require a specific library. The second process rebuilds it. Otherwise, another eligible component can make packaging succeed even if `lib` is private.
+
+Both `app=` and `package=` scope **every goal** in one invocation. Appending `package=lib` to a combined command skips the web app's checks, tests and build.
+
+If custom tests clean, overwrite or instrument `dist/`, Make won't restore those files in the same invocation. Modified files can still pass publint and attw. Isolate those writes or run `make check && make test && make build && make package` to rebuild between stages. Omit the final command without packaging, or add `package=lib` only to that final command for a specific library.
+
 ### Container budgets and Git worktrees
 
 - Devkit automatically sizes container CPU, memory, and worker concurrency from the active cgroup quota (falling back cleanly to in-process toolchain bounds when nested Docker-in-Docker lacks cgroup v2 controller delegation). Override detected ceilings when needed via `DEVKIT_CPUS=<cores>` and `DEVKIT_MEMORY_LIMIT=<bytes>` (for example `DEVKIT_CPUS=2 DEVKIT_MEMORY_LIMIT=4g`).

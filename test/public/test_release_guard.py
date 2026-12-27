@@ -512,6 +512,42 @@ REQUIRED_DOCS = (
 
 
 class DocumentationGuard(unittest.TestCase):
+    def test_ci_examples_share_one_make_invocation(self):
+        def section(source, key):
+            """Read a block mapping from the two examples without a YAML dependency."""
+            lines = source.splitlines()
+            start = lines.index(key + ":") + 1
+            end = next((i for i in range(start, len(lines))
+                        if lines[i].strip() and not lines[i].startswith(" ")), len(lines))
+            return textwrap.dedent("\n".join(lines[start:end]))
+
+        source = (REPO / "docs/ci.md").read_text()
+        github, gitlab = re.findall(r"(?ms)^```yaml\n(.*?)^```", source)
+        steps = section(section(section(github, "jobs"), "verify"), "steps")
+        script = section(section(gitlab, "verify"), "script")
+        for provider, block, indent, prefix in (
+            ("GitHub Actions", steps, "  ", "run: "),
+            ("GitLab CI", script, "", "- "),
+        ):
+            with self.subTest(provider=provider):
+                # Count standalone commands in multiline scripts too. Only the
+                # commented replacement may include the optional package goal.
+                commands = [line for line in block.splitlines()
+                            if re.match(r" *(?:# *)?(?:- )?(?:run: )?make\b", line)]
+                self.assertEqual(commands, [
+                    indent + prefix + "make setup",
+                    indent + prefix + "make check test build",
+                    indent + "# " + prefix + "make check test build package",
+                ])
+
+    def test_consumer_guides_cover_ci_packaging_choices(self):
+        for path in ("runtime/GUIDE.md", "docs/workflows.md"):
+            with self.subTest(path=path):
+                commands = re.findall(r"`(make [^`\n]+)`", (REPO / path).read_text())
+                for command in ("make check test build", "make check test build package",
+                                "make check test build && make package package=lib"):
+                    self.assertIn(command, commands)
+
     def test_required_standalone_docs_exist_and_relative_links_resolve(self):
         for rel in REQUIRED_DOCS:
             self.assertTrue((REPO / rel).is_file(), f"Missing required documentation file: {rel}")
