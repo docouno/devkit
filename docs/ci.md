@@ -2,6 +2,16 @@
 
 Devkit projects require Linux x86-64 or ARM64, Docker Engine with Docker Compose `5.0.0` or newer, and GNU Make on CI runners — no host Node.js or Rust toolchains are required to run `make setup`, `make check`, `make test`, `make build`, or `make package`.
 
+## Choose one command after setup
+
+Run `make setup` separately. Both examples use `make check test build` for the whole workspace. To produce release artifacts, **replace** that command with `make check test build package`. When a web app depends on a library, Make builds the library once before checking the app and reuses that build for the remaining goals in the same invocation. A failed gate stops the command before later goals run.
+
+> **Keep built files intact.** The default scripts preserve shared outputs. If a custom test cleans, overwrites or instruments `dist/` in place, Make will not rebuild it in the same invocation. Even a modified package can pass publint and attw. Isolate those writes or use `make check && make test && make build && make package` to rebuild between stages. Omit the last command if you don't need packages. This applies to combined goals even when you package separately.
+
+Without a selector, `package` archives all registered Electron apps and all `ts-library` and `react-ui` libraries with an explicit `"private": false`. Private libraries may still build without producing an archive. Packaging fails if nothing qualifies. If another component qualifies, success alone doesn't tell you whether a particular library was packaged.
+
+**Selectors apply to every goal.** Appending `package=lib` to the combined command skips the web app's checks, tests and build. The same scope rule applies to `app=`. To check the entire workspace and require an archive for `lib`, run `make check test build && make package package=lib`. The second Make process builds the library again and fails if it can't be packaged.
+
 ## GitHub Actions
 
 ```yaml
@@ -43,11 +53,10 @@ jobs:
         run: make setup
 
       - name: Run quality gates and build
-        run: |
-          make check
-          make test
-          make build
-          # make package  # Uncomment when packaging an Electron app or a "private": false library
+        # Use separate calls if custom scripts change built files in dist/.
+        run: make check test build
+        # To package, replace the line above with the next line.
+        # run: make check test build package
 
       - name: Upload packaged release artifacts
         if: hashFiles('packages/*/release/*.tgz', 'apps/*/release/*.tar.gz') != ''
@@ -92,10 +101,10 @@ verify:
       fi
   script:
     - make setup
-    - make check
-    - make test
-    - make build
-    # - make package  # Uncomment when packaging an Electron app or a "private": false library
+    # Use separate calls if custom scripts change built files in dist/.
+    - make check test build
+    # To package, replace the line above with the next line.
+    # - make check test build package
   artifacts:
     paths:
       - packages/*/release/

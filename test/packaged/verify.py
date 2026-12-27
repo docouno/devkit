@@ -203,7 +203,7 @@ def library_release(component, name, version):
     # Dictionary equality alone accepts the JSON number 1 in place of true.
     require(receipt == expected and receipt["publintPassed"] is True and receipt["attwPassed"] is True,
             f"Receipt does not match {filename}: {receipt} != {expected}")
-    return tarball, files
+    return tarball, files, expected["sha256"]
 
 
 def publish_links_crate(registry, name, links):
@@ -1474,13 +1474,18 @@ class Verification:
                     "Failed build emitted a release")
         return output
 
-    def verify_package_inputs(self, root, name, version):
-        component = root / "packages/lib"
-        tarball, files = library_release(component, name, version)
-        before = sha256(tarball.read_bytes())
-        self.results.append({"label": "tslib-zero-app-package", "passed": True,
-                             "archive": tarball.name, "sha256": before})
+    def verify_tslib_archive(self, root, label):
+        lib = root / "packages/lib"
+        tarball, files, digest = library_release(lib, "@corp/sdk", "0.2.0")
+        for entry in ("dist/index.mjs", "dist/index.d.mts"):
+            require(files["package/" + entry] == (lib / entry).read_bytes(),
+                    f"Library tarball does not contain the current {entry}")
+        self.results.append({"label": label, "passed": True, "archive": tarball.name, "sha256": digest})
+        return tarball, files, digest
 
+    def verify_package_inputs(self, root):
+        component = root / "packages/lib"
+        tarball, files, before = self.verify_tslib_archive(root, "tslib-zero-app-package")
         readme = component / "README.md"
         declaration = component / "dist/index.d.mts"
         marker = f"after-build-{self.token}"
@@ -1491,8 +1496,8 @@ class Verification:
                       f"\t@echo '{marker}' >> packages/lib/README.md\n")
         with changed_files({fragment: add_readme, readme: readme.read_text() if readme.exists() else ""}):
             self.make(root, *args, "add-readme", "package", "package=lib", label="tslib-package-new-readme")
-            updated, contents = library_release(component, name, version)
-            require(updated == tarball and sha256(updated.read_bytes()) != before,
+            updated, contents, after = self.verify_tslib_archive(root, "tslib-updated-archive")
+            require(updated == tarball and after != before,
                     "Expected different bytes for the same package version")
             require(marker in readme.read_text() and contents["package/README.md"] == readme.read_bytes(),
                     "Package did not include the README written after build")
@@ -1513,6 +1518,45 @@ class Verification:
                     "Expected packaging to reject the declaration changed after a successful build")
             require((tarball.read_bytes(), receipt.read_bytes()) == previous,
                     "Failed validation replaced the previous tarball or receipt")
+
+    def verify_shared_library_build(self, root):
+        self.run("tslib-add-web", self.cli(self.manager, "add-app", root, "--name", "web",
+                                          "--template", "react-web", "--use", "lib"))
+        web = root / "apps/web"
+        lib = root / "packages/lib"
+        components = json.loads((root / ".devkit/manifest.json").read_text())["components"]
+        require(set(components) == {"apps/web", "packages/lib"}
+                and components["apps/web"]["dependencies"] == ["packages/lib"],
+                "Missing web dependency on the registered library")
+        require(json.loads((web / "package.json").read_text())["dependencies"]["@corp/sdk"] == "workspace:*",
+                "Web app does not use the workspace library")
+        rules = (root / ".devkit/project.mk").read_text().splitlines()
+        for rule in ("check-web: check/packages/lib build/packages/lib", "test-web: build/packages/lib",
+                     "build-web: build/packages/lib", "package/packages/lib: build/packages/lib"):
+            require(rule in rules, f"Missing generated prerequisite: {rule}")
+        require((root / ".devkit/runtime/GUIDE.md").read_bytes() == (self.manager / "runtime/GUIDE.md").read_bytes(),
+                "Installed guide differs from the selected release")
+
+        before = source_snapshot(root)
+        self.make(root, "setup", label="tslib-web-setup")
+        # Discard outputs from the zero-app run before checking the combined command.
+        for directory in (lib / "dist", lib / "release", web / "dist"):
+            if directory.exists():
+                shutil.rmtree(directory)
+        output = self.make(root, "check", "test", "build", "package", label="tslib-web-ci")
+        output = re.sub(r"\x1b\[[0-9;]*m", "", output)
+        require(output.count("tsdown && devkit-verify --pack") == 1, "Expected a single library build")
+        require(output.count("devkit-pack") == 1, "Expected a single packaging step")
+        # Match each Vitest summary to its working directory, in either order.
+        suites = re.split(r"(?m)^\s*RUN\s+\S+\s+/workspace/", output)[1:]
+        require(sorted(suite.splitlines()[0].strip() for suite in suites) == ["apps/web", "packages/lib"],
+                "Expected one Vitest run in each component")
+        for suite in suites:
+            require(re.search(r"(?m)^\s*Tests\s+[1-9]\d* passed\b", suite),
+                    f"No passing tests in {suite.splitlines()[0]}")
+        require((web / "dist/index.html").is_file(), "Missing web production build")
+        self.verify_tslib_archive(root, "tslib-web-package")
+        require(source_snapshot(root) == before, "Workspace setup or CI gates changed source inputs")
 
     def verify_v04_libraries_and_design_system(self, fullstack):
         # 1. Zero-app ts-library lifecycle: init -> setup -> dev refusal -> check/test/build ->
@@ -1544,7 +1588,8 @@ class Verification:
         self.make(tslib, "setup", label="tslib-setup-after-version")
         self.make(tslib, "package", label="tslib-package")
 
-        self.verify_package_inputs(tslib, "@corp/sdk", "0.2.0")
+        self.verify_package_inputs(tslib)
+        self.verify_shared_library_build(tslib)
 
         # 2. Design-system preset: packages/ui + apps/playground, live HMR on packages/ui/src/Button.tsx,
         #    and publishable UI library packaging.
@@ -1595,11 +1640,11 @@ class Verification:
             self.make(ds, "setup", label="design-system-setup-after-sync")
             passed = self.make(ds, *args, label="design-system-ui-package")
             require(marker in passed, "Playground check marker did not run with a valid UI library")
-        ui_tarball, ui_members = library_release(ds / "packages/ui", ui_pkg["name"], ui_pkg["version"])
+        ui_tarball, ui_members, ui_digest = library_release(ds / "packages/ui", ui_pkg["name"], ui_pkg["version"])
         require(any(name.endswith(".css") and name.startswith("package/dist/") for name in ui_members),
                 "Packaged react-ui archive lacks dist/*.css")
         self.results.append({"label": "design-system-ui-package", "passed": True,
-                             "archive": ui_tarball.name, "sha256": sha256(ui_tarball.read_bytes())})
+                             "archive": ui_tarball.name, "sha256": ui_digest})
 
     def cleanup(self):
         errors = []

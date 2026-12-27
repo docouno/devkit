@@ -107,7 +107,9 @@ Start with a public `ts-library` named `lib` and a dependent `react-web` app (fo
 | `make package package=lib`      | 1               | 2              | Yes              |
 | `make check test build package` | 1               | 2              | Yes              |
 
-Make shares the library build across targets within one invocation. Use `make --trace` with the same goals to see when the application runs between the two checks.
+Make shares the library build across targets within one invocation. Use `make --trace` with the same goals to see when the application runs between the two checks. Leave `package=lib` off the combined command so it also checks the app.
+
+If custom scripts modify `dist/`, even a modified bundle can pass both validators. [Use separate Make invocations](ci.md#choose-one-command-after-setup) to rebuild before packaging, or keep those writes outside `dist/`.
 
 ### Local cost of the extra check
 

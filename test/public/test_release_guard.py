@@ -512,6 +512,47 @@ REQUIRED_DOCS = (
 
 
 class DocumentationGuard(unittest.TestCase):
+    def test_ci_examples_share_one_make_invocation(self):
+        def section(source, key):
+            """Read a block mapping from the two examples without a YAML dependency."""
+            lines = source.splitlines()
+            start = lines.index(key + ":") + 1
+            end = next((i for i in range(start, len(lines)) if re.match(r"[^\s#]", lines[i])), len(lines))
+            # Comments can have any indentation. Keep only the optional Make commands.
+            body = (line for line in lines[start:end]
+                    if not line.lstrip().startswith("#") or line.lstrip().startswith(("# run: make ", "# - make ")))
+            return textwrap.dedent("\n".join(body))
+
+        def mentions_make(line):
+            return not re.match(r"(?:- +)?name\s*:", line) and re.search(r"\bmake\b", line)
+
+        source = (REPO / "docs/ci.md").read_text()
+        github, gitlab = re.findall(r"(?ms)^```yaml\n(.*?)^```", source)
+        steps = section(section(section(github, "jobs"), "verify"), "steps")
+        script = section(section(gitlab, "verify"), "script")
+        # Keep each field with its continuations. Look for Make on every
+        # line so unfamiliar quoting or indentation cannot hide another call.
+        for provider, entries, indent, prefix in (
+            ("GitHub Actions", re.split(r"(?m)^(?=\S|  \S)", steps), "  ", "run: "),
+            ("GitLab CI", re.split(r"(?m)^(?=\S)", script), "", "- "),
+        ):
+            with self.subTest(provider=provider):
+                make_entries = [entry.rstrip() for entry in entries
+                                if any(mentions_make(line.strip()) for line in entry.splitlines())]
+                self.assertEqual(make_entries, [
+                    indent + prefix + "make setup",
+                    indent + prefix + "make check test build",
+                    indent + "# " + prefix + "make check test build package",
+                ])
+
+    def test_consumer_guides_cover_ci_packaging_choices(self):
+        for path in ("runtime/GUIDE.md", "docs/workflows.md"):
+            with self.subTest(path=path):
+                commands = re.findall(r"`(make [^`\n]+)`", (REPO / path).read_text())
+                for command in ("make check test build", "make check test build package",
+                                "make check test build && make package package=lib"):
+                    self.assertIn(command, commands)
+
     def test_required_standalone_docs_exist_and_relative_links_resolve(self):
         for rel in REQUIRED_DOCS:
             self.assertTrue((REPO / rel).is_file(), f"Missing required documentation file: {rel}")

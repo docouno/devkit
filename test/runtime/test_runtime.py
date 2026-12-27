@@ -299,7 +299,10 @@ fs.mkdirSync('dist', {recursive:true});
 fs.writeFileSync('dist/result', action);
 fs.writeFileSync('dist/index.js', 'module.exports = true;\n');
 fs.writeFileSync('node_modules/task-output', action);
-if (fs.existsSync('FAIL')) process.exit(42);
+if (fs.existsSync('FAIL')) {
+  console.error('FAIL ' + path.basename(process.cwd()) + ' ' + action);
+  process.exit(42);
+}
 console.log('GATE ' + path.basename(process.cwd()) + ' ' + action);
 if (fs.existsSync('SLOW')) {
   require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(()=>{},25000)'], {stdio:'ignore'});
@@ -308,6 +311,25 @@ if (fs.existsSync('SLOW')) {
 }
 ''')
     accept_runtime(root, native=True, package_profiles=package_profiles)
+
+
+def configure_library_gate(directory, *, private):
+    manifest = directory / "package.json"
+    package = json.loads(manifest.read_text())
+    package.update(private=private, files=["dist"])
+    # Packaging mounts dist read-only, unlike gate.cjs which writes build outputs.
+    package["scripts"]["package"] = "node gate-pack.cjs"
+    manifest.write_text(json.dumps(package) + "\n")
+    (directory / "gate-pack.cjs").write_text("""
+const fs = require('node:fs');
+const name = require('node:path').basename(process.cwd());
+fs.copyFileSync('dist/index.js', 'release/' + name + '.tgz');
+console.log('GATE ' + name + ' package');
+""")
+
+
+def gate_events(result):
+    return [line.removeprefix("GATE ") for line in result.stdout.splitlines() if line.startswith("GATE ")]
 
 
 def seal_runtime(root):
@@ -2314,6 +2336,59 @@ assert.equal(fs.readFileSync('/workspace/.env.example','utf8'),'PUBLIC=example\\
         result = self.make("test-api", check=False)
         self.assertEqual(result.returncode, 2)
         self.assertIn("42", result.stdout + result.stderr)
+
+    def test_ci_goals_share_library_build_and_scope_all_goals_together(self):
+        profiles = {"apps/web": "web", "packages/lib": "ts-library"}
+        write_fixture(self.root, apps=("web",), packages=("lib",), package_profiles=profiles)
+        configure_library_gate(self.root / "packages/lib", private=False)
+        web = self.root / "apps/web/package.json"
+        manifest = json.loads(web.read_text())
+        manifest["dependencies"] = {"devkit-test-lib": "workspace:*"}
+        web.write_text(json.dumps(manifest) + "\n")
+        accept_runtime(self.root, native=True, package_profiles=profiles)
+        self.make("setup")
+
+        goals = ("check", "test", "build")
+        workspace = [f"{name} {goal}" for name in ("web", "lib") for goal in goals]
+        archive = self.root / "packages/lib/release/lib.tgz"
+        failure = self.root / "apps/web/FAIL"
+        failure.touch()
+        blocked = self.make(*goals, "package", check=False)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("FAIL web check", blocked.stdout + blocked.stderr)
+        self.assertCountEqual(gate_events(blocked), ["lib check", "lib build"])
+        self.assertFalse(archive.exists())
+        failure.unlink()
+
+        for extra in ((), ("package",)):
+            with self.subTest(extra=extra):
+                events = gate_events(self.make(*goals, *extra))
+                self.assertCountEqual(events, workspace + (["lib package"] if extra else []))
+                for prerequisite in ("lib check", "lib build"):
+                    self.assertLess(events.index(prerequisite), events.index("web check"))
+                self.assertEqual(archive.is_file(), bool(extra))
+                if extra:
+                    self.assertLess(events.index("web build"), events.index("lib package"))
+                else:
+                    # A second invocation keeps workspace coverage but rebuilds lib.
+                    targeted = self.make("package", "package=lib")
+                    self.assertEqual(gate_events(targeted), ["lib build", "lib package"])
+                    self.assertTrue(archive.is_file())
+                    archive.unlink()
+
+        scoped = self.make(*goals, "package", "package=lib")
+        self.assertEqual(gate_events(scoped), ["lib check", "lib test", "lib build", "lib package"])
+
+    def test_aggregate_package_can_build_private_libraries_without_archiving_them(self):
+        profiles = {"packages/lib": "ts-library", "packages/internal": "ts-library"}
+        write_fixture(self.root, apps=(), packages=("lib", "internal"), package_profiles=profiles)
+        configure_library_gate(self.root / "packages/lib", private=False)
+        configure_library_gate(self.root / "packages/internal", private=True)
+        accept_runtime(self.root, native=True, package_profiles=profiles)
+        self.make("setup")
+        self.assertCountEqual(gate_events(self.make("package")), ["lib build", "internal build", "lib package"])
+        self.assertTrue((self.root / "packages/lib/release/lib.tgz").is_file())
+        self.assertFalse((self.root / "packages/internal/release/internal.tgz").exists())
 
     def test_one_workspace_setup_shared_library_gates_and_full_input_receipt(self):
         write_fixture(self.root, ("web", "api"), ("client",))
