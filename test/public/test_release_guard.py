@@ -525,19 +525,22 @@ class DocumentationGuard(unittest.TestCase):
         github, gitlab = re.findall(r"(?ms)^```yaml\n(.*?)^```", source)
         steps = section(section(section(github, "jobs"), "verify"), "steps")
         script = section(section(gitlab, "verify"), "script")
-        for provider, block, indent, prefix in (
-            ("GitHub Actions", steps, "  ", "run: "),
-            ("GitLab CI", script, "", "- "),
+        # Keep continuation lines with their YAML field. A folded selector
+        # changes every goal, and a quoted command still runs a second Make.
+        fields = re.split(r"(?m)^(?=- |  \S)", steps)
+        runs = [field for field in fields if re.match(r"""(?:- +|  )(?:# )?(['"]?run['"]?\s*:|\{)""", field)]
+        items = re.split(r"(?m)^(?=\S)", script)
+        commands = [item for item in items if item.startswith(("- ", "# - "))]
+        for provider, entries, prefix in (
+            ("GitHub Actions", runs, "run: "),
+            ("GitLab CI", commands, "- "),
         ):
             with self.subTest(provider=provider):
-                # Count standalone commands in multiline scripts too. Only the
-                # commented replacement may include the optional package goal.
-                commands = [line for line in block.splitlines()
-                            if re.match(r" *(?:# *)?(?:- )?(?:run: )?make\b", line)]
-                self.assertEqual(commands, [
-                    indent + prefix + "make setup",
-                    indent + prefix + "make check test build",
-                    indent + "# " + prefix + "make check test build package",
+                make_entries = [entry.strip() for entry in entries if re.search(r"\bmake\b", entry)]
+                self.assertEqual(make_entries, [
+                    prefix + "make setup",
+                    prefix + "make check test build",
+                    "# " + prefix + "make check test build package",
                 ])
 
     def test_consumer_guides_cover_ci_packaging_choices(self):
