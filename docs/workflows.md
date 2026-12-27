@@ -142,7 +142,15 @@ You can also invoke `npx @docouno/devkit@0.6.0 sync . [--preview] [--reconcile-l
 
 ## 5. Run Daily Gates and Development Services
 
-All root `Makefile` gates run inside read-only, network-isolated (`--network none`) containers after `make setup`:
+For [CI](ci.md), run `make setup` separately, then choose `make check test build` or `make check test build package`. With the default scripts, Make builds a shared library once before checking a dependent app. Later goals in the same invocation reuse that build.
+
+If custom scripts clean, overwrite or instrument `dist/`, Make won't rebuild it in the same invocation. Even modified files can pass publint and attw. Isolate those writes or run `make check && make test && make build && make package` to rebuild between stages. Omit the last command when you don't need packages.
+
+Without a selector, `package` archives registered Electron apps and `ts-library` and `react-ui` libraries with explicit `"private": false`. Private libraries can build without an archive. Packaging fails if nothing qualifies, but another eligible component can make it succeed when a particular library is private.
+
+Both `app=` and `package=` apply to **all goals** in one invocation. Appending `package=lib` to the combined command skips the app's checks, tests and build. To check the whole workspace and require `lib`, run `make check test build && make package package=lib`. The second process rebuilds the library. If your scripts modify outputs, keep the separate calls above and scope only the final `make package`.
+
+You can also run each command independently. After setup, checks, tests, builds and packaging run in network-isolated containers with read-only source mounts.
 
 ```sh
 make setup                  # Pull pinned images and install locked dependencies
