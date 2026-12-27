@@ -199,7 +199,9 @@ def library_release(component):
         "integrity": "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode("ascii"),
         "entryCount": len(entries), "publintPassed": True, "attwProfile": "esm-only", "attwPassed": True,
     }
-    require(receipt == expected, f"Receipt does not match {filename}: {receipt} != {expected}")
+    # Dictionary equality alone accepts the JSON number 1 in place of true.
+    require(receipt == expected and receipt["publintPassed"] is True and receipt["attwPassed"] is True,
+            f"Receipt does not match {filename}: {receipt} != {expected}")
     return tarball, files
 
 
